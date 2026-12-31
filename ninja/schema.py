@@ -31,10 +31,18 @@ import pydantic
 from django.db.models import Manager, QuerySet
 from django.db.models.fields.files import FieldFile
 from django.template import Variable, VariableDoesNotExist
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    GetCoreSchemaHandler,
+    ValidationInfo,
+    model_validator,
+)
 from pydantic._internal._model_construction import ModelMetaclass
 from pydantic.functional_validators import ModelWrapValidatorHandler
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
+from pydantic_core import CoreSchema, core_schema
 from typing_extensions import dataclass_transform
 
 from ninja.signature.utils import get_args_names, has_kwargs
@@ -46,6 +54,10 @@ assert pydantic_version >= [2, 0], "Pydantic 2.0+ required"
 __all__ = ["BaseModel", "Field", "DjangoGetter", "Schema"]
 
 S = TypeVar("S", bound="Schema")
+
+
+# Most fields have a value of exactly one of these types, which needs no conversion
+_PLAIN_TYPES = frozenset((str, int, float, bool, type(None), list, dict))
 
 
 class DjangoGetter:
@@ -99,6 +111,9 @@ class DjangoGetter:
     #         return default
 
     def _convert_result(self, result: Any) -> Any:
+        if type(result) in _PLAIN_TYPES:
+            return result
+
         if isinstance(result, Manager):
             return list(result.all())
 
@@ -215,14 +230,77 @@ class NinjaGenerateJsonSchema(GenerateJsonSchema):
         return result
 
 
+def _unchanged(values: Any) -> Any:
+    return values
+
+
+def _references(schema: Any) -> list[str]:
+    "Refs of the schemas nested in a core schema"
+    if isinstance(schema, dict):
+        if schema.get("type") == "definition-ref":
+            return [schema["schema_ref"]]
+        schema = schema.values()
+    elif not isinstance(schema, (list, tuple)):
+        return []
+    return [ref for item in schema for ref in _references(item)]
+
+
 class Schema(BaseModel, metaclass=ResolverMetaclass):
     model_config = ConfigDict(from_attributes=True)
+
+    if pydantic_version >= [2, 11]:  # pragma: no branch
+
+        @classmethod
+        def __get_pydantic_core_schema__(
+            cls, source: Any, handler: GetCoreSchemaHandler
+        ) -> CoreSchema:
+            """
+            Lets pydantic reuse the compiled validator of this schema in the models
+            that contain it. Otherwise each of them compiles its own copy of the schema
+            and of everything below it, which can take hundreds of megabytes (#1444).
+
+            Pydantic does not reuse a validator that starts with a "wrap" function, as
+            the function would run twice. _run_root_validator can run twice, so here it
+            comes second, after a function that does nothing.
+            """
+            schema: Any = handler(source)
+            function = schema.get("function", {}).get("function")
+            if function is _unchanged:
+                # Inside another model the extra function is of no use
+                return {**schema["schema"], "ref": schema["ref"]}
+            if (
+                schema["type"] == "function-wrap"
+                and schema["schema"]["type"] == "model"
+                # A subclass can bring its own _run_root_validator
+                and function.__module__ == __name__
+                # These validate twice already, and every level of nesting adds to that
+                and cls.model_config.get("extra") != "forbid"
+                and not cls.model_config.get("validate_assignment")
+            ):
+                nested = _references(schema["schema"])
+                # Copies multiply only where a schema contains several others, below
+                # that the second run costs more than it saves. Recursive schemas are
+                # reused without help.
+                if len(nested) > 1 and schema["ref"] not in nested:
+                    ref = schema.pop("ref")
+                    return core_schema.no_info_before_validator_function(
+                        _unchanged, schema, ref=ref
+                    )
+            return schema  # type: ignore[no-any-return]
 
     @model_validator(mode="wrap")
     @classmethod
     def _run_root_validator(
         cls, values: Any, handler: ModelWrapValidatorHandler[S], info: ValidationInfo
     ) -> Any:
+        if (
+            type(values) is DjangoGetter
+            and values._schema_cls is cls
+            and values._context is info.context
+        ):
+            # The second run for this object, see __get_pydantic_core_schema__
+            return handler(values)
+
         # If Pydantic intends to validate against the __dict__ of the immediate Schema
         # object, then we need to call `handler` directly on `values` before the conversion
         # to DjangoGetter, since any checks or modifications on DjangoGetter's __dict__
