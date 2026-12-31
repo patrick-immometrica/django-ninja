@@ -9,7 +9,10 @@ from typing import (
     Optional,
     Union,
     cast,
+    get_args,
+    get_origin,
 )
+from weakref import WeakValueDictionary
 
 import pydantic
 from asgiref.sync import async_to_sync, sync_to_async
@@ -56,6 +59,24 @@ async def _await_coroutine(coroutine: Coroutine[Any, Any, Any]) -> Any:
     and warn. ``async_to_sync`` needs a real ``async def``, hence this helper.
     """
     return await coroutine
+
+
+# Operations with the same response type share one response model: each model holds
+# its own compiled copy of every schema nested in it (see issue #1444).
+_response_models: "WeakValueDictionary[Any, type[Schema]]" = WeakValueDictionary()
+
+
+def _annotation_key(annotation: Any) -> Any:
+    """
+    Dict key for a type annotation that keeps the order of its arguments:
+    Union[A, B] == Union[B, A] and Literal["a", "b"] == Literal["b", "a"],
+    but their schemas are different.
+    """
+    args = get_args(annotation)
+    if not args:
+        # 1 == True, but Literal[1] and Literal[True] are different
+        return type(annotation), annotation
+    return (get_origin(annotation), *map(_annotation_key, args))
 
 
 class Operation:
@@ -496,6 +517,17 @@ class Operation:
     def _create_response_model(self, response_param: Any) -> Optional[type[Schema]]:
         if response_param is None:
             return None
+        key = _annotation_key(response_param)
+        try:
+            model = _response_models.get(key)
+        except TypeError:  # unhashable Annotated[] metadata
+            return self._build_response_model(response_param)
+        if model is None:
+            model = self._build_response_model(response_param)
+            _response_models[key] = model
+        return model
+
+    def _build_response_model(self, response_param: Any) -> type[Schema]:
         attrs = {"__annotations__": {"response": response_param}}
         return type("NinjaResponseSchema", (Schema,), attrs)
 

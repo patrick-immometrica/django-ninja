@@ -665,13 +665,15 @@ def test_config_error_NOT_SET():
 
 
 @pytest.mark.skipif(version_info < (3, 11), reason="Not needed at this Python version")
-def test_pagination_works_with_unnamed_classes():
+def test_pagination_works_with_unnamed_classes(monkeypatch):
     """
     This test lets you check that the typing.Any case handled in `ninja.pagination.make_response_paginated`
     works for Python>=3.11, as a typing.Any does possess the __name__ attribute past that version
     """
     operation = Operation("/whatever", ["GET"], lambda: None, response=list[int])
-    operation.response_models[200].__annotations__["response"] = list[object()]
+    # Other operations share this response model, monkeypatch restores it
+    annotations = operation.response_models[200].__annotations__
+    monkeypatch.setitem(annotations, "response", list[object()])
     with pytest.raises(
         PydanticSchemaGenerationError
     ):  # It does fail after we passed the logic that we are testing
